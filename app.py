@@ -79,6 +79,28 @@ def initialize_database():
         )
         """)
 
+        # Check existing database columns
+        columns = [
+            row[1]
+            for row in conn.execute(
+                "PRAGMA table_info(login_logs)"
+            ).fetchall()
+        ]
+
+        # Add missing log_id column to older databases
+        if "log_id" not in columns:
+
+            conn.execute("""
+            ALTER TABLE login_logs
+            ADD COLUMN log_id TEXT
+            """)
+
+            conn.execute("""
+            CREATE UNIQUE INDEX IF NOT EXISTS
+            idx_login_logs_log_id
+            ON login_logs(log_id)
+            """)
+
         conn.execute("""
         CREATE TABLE IF NOT EXISTS incidents (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -93,7 +115,6 @@ def initialize_database():
 
 
 initialize_database()
-
 
 # --------------------------------------------------
 # LOAD CSV DATASET
