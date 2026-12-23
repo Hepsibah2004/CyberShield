@@ -38,44 +38,27 @@ h1, h2, h3 {
 </style>
 """, unsafe_allow_html=True)
 
+
 # -------------------------------
-# GENERATE DEMO SECURITY DATA
+# LOAD SECURITY DATASET
 # -------------------------------
 
 @st.cache_data
-def generate_data():
+def load_data():
+    df = pd.read_csv("sample_login_logs.csv")
 
-    records = []
+    df = df.rename(columns={
+        "timestamp": "Timestamp",
+        "user": "Username",
+        "ip_address": "IP Address",
+        "status": "Status"
+    })
 
-    for i in range(500):
+    df["Timestamp"] = pd.to_datetime(df["Timestamp"])
 
-        status = random.choices(
-            ["Success", "Failed"],
-            weights=[80, 20]
-        )[0]
+    return df
 
-        records.append({
-            "Timestamp": datetime.now() - timedelta(
-                minutes=random.randint(1, 10000)
-            ),
-            "Username": f"user_{random.randint(1, 50)}",
-            "IP Address": random.choice([
-                "192.168.1.10",
-                "192.168.1.20",
-                "203.0.113.15",
-                "198.51.100.25",
-                "192.168.1.30"
-            ]),
-            "Status": status
-        })
-
-    return pd.DataFrame(records)
-
-
-if "logs" not in st.session_state:
-    st.session_state.logs = generate_data()
-
-df = st.session_state.logs
+df = load_data()
 
 # -------------------------------
 # SIDEBAR NAVIGATION
