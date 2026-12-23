@@ -142,35 +142,82 @@ elif page == "Login Monitoring":
     )
 
 # -------------------------------
-# THREAT DETECTION
+# ADVANCED THREAT DETECTION
 # -------------------------------
 
 elif page == "Threat Detection":
 
-    st.title("🚨 Threat Detection")
+    st.title("🚨 Advanced Threat Detection")
 
-    failed_df = df[df["Status"] == "Failed"]
+    failed_df = df[df["Status"] == "Failed"].copy()
 
-    ip_counts = failed_df["IP Address"].value_counts()
+    threat_records = []
 
-    suspicious = ip_counts[ip_counts >= 5]
+    for ip, group in failed_df.groupby("IP Address"):
 
-    if len(suspicious) > 0:
+        times = group["Timestamp"].sort_values().reset_index(drop=True)
+
+        max_attempts = 0
+
+        for current_time in times:
+
+            start_time = current_time - pd.Timedelta(minutes=30)
+
+            attempts = times[
+                (times >= start_time) &
+                (times <= current_time)
+            ].count()
+
+            max_attempts = max(max_attempts, attempts)
+
+        if max_attempts >= 5:
+
+            if max_attempts >= 10:
+                severity = "Critical"
+            elif max_attempts >= 7:
+                severity = "High"
+            else:
+                severity = "Medium"
+
+            threat_records.append({
+                "IP Address": ip,
+                "Failed Attempts (30 min)": max_attempts,
+                "Severity": severity
+            })
+
+    if threat_records:
+
+        threats = pd.DataFrame(threat_records)
 
         st.warning("Suspicious login activity detected!")
 
         st.dataframe(
-            suspicious.reset_index().rename(
-                columns={
-                    "index": "IP Address",
-                    "count": "Failed Attempts"
-                }
-            ),
+            threats,
             use_container_width=True
         )
 
+        st.subheader("Threat Severity Overview")
+
+        severity_chart = threats["Severity"].value_counts().reset_index()
+        severity_chart.columns = ["Severity", "Count"]
+
+        fig = px.bar(
+            severity_chart,
+            x="Severity",
+            y="Count",
+            title="Detected Threats by Severity"
+        )
+
+        st.plotly_chart(fig, use_container_width=True)
+
     else:
-        st.success("No suspicious IP addresses detected.")
+
+        st.success("No suspicious login activity detected.")
+
+    st.info(
+        "Detection rule: 5 or more failed login attempts "
+        "from the same IP within 30 minutes."
+    )
 
 # -------------------------------
 # INCIDENT MANAGEMENT
