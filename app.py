@@ -3,13 +3,12 @@ import pandas as pd
 import plotly.express as px
 import sqlite3
 import hashlib
-from datetime import datetime, timedelta
 from pathlib import Path
+from datetime import datetime
 
-
-# --------------------------------------------------
+# =====================================================
 # PAGE CONFIGURATION
-# --------------------------------------------------
+# =====================================================
 
 st.set_page_config(
     page_title="CyberShield | Security Monitoring",
@@ -17,19 +16,22 @@ st.set_page_config(
     layout="wide"
 )
 
+BASE_DIR = Path(__file__).resolve().parent
+CSV_FILE = BASE_DIR / "sample_login_logs.csv"
+DB_FILE = BASE_DIR / "cybershield_v2.db"
 
-# --------------------------------------------------
+# =====================================================
 # CUSTOM DESIGN
-# --------------------------------------------------
+# =====================================================
 
 st.markdown("""
 <style>
 .stApp {
     background-color: #0b1120;
-    color: #ffffff;
+    color: #e2e8f0;
 }
 
-[data-testid="stSidebar"] {
+section[data-testid="stSidebar"] {
     background-color: #111827;
 }
 
@@ -38,28 +40,39 @@ h1, h2, h3 {
 }
 
 .metric-card {
-    background-color: #1e293b;
+    background-color: #172033;
     padding: 20px;
     border-radius: 12px;
-    border: 1px solid #334155;
+    border: 1px solid #263449;
 }
 
 div[data-testid="stMetric"] {
-    background-color: #1e293b;
+    background-color: #172033;
     padding: 15px;
     border-radius: 10px;
+    border: 1px solid #263449;
 }
 
+div[data-testid="stMetricLabel"] {
+    color: #94a3b8;
+}
+
+div[data-testid="stMetricValue"] {
+    color: #38bdf8;
+}
+
+.stButton button {
+    background-color: #0284c7;
+    color: white;
+    border-radius: 8px;
+}
 </style>
 """, unsafe_allow_html=True)
 
 
-# --------------------------------------------------
-# DATABASE SETUP
-# --------------------------------------------------
-
-DB_FILE = "cybershield.db"
-
+# =====================================================
+# DATABASE CONNECTION
+# =====================================================
 
 def get_connection():
     return sqlite3.connect(DB_FILE)
@@ -79,28 +92,6 @@ def initialize_database():
         )
         """)
 
-        # Check existing database columns
-        columns = [
-            row[1]
-            for row in conn.execute(
-                "PRAGMA table_info(login_logs)"
-            ).fetchall()
-        ]
-
-        # Add missing log_id column to older databases
-        if "log_id" not in columns:
-
-            conn.execute("""
-            ALTER TABLE login_logs
-            ADD COLUMN log_id TEXT
-            """)
-
-            conn.execute("""
-            CREATE UNIQUE INDEX IF NOT EXISTS
-            idx_login_logs_log_id
-            ON login_logs(log_id)
-            """)
-
         conn.execute("""
         CREATE TABLE IF NOT EXISTS incidents (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -113,22 +104,42 @@ def initialize_database():
         )
         """)
 
+        conn.execute("""
+        CREATE INDEX IF NOT EXISTS idx_login_timestamp
+        ON login_logs(timestamp)
+        """)
+
+        conn.execute("""
+        CREATE INDEX IF NOT EXISTS idx_incident_status
+        ON incidents(status)
+        """)
+
 
 initialize_database()
 
-# --------------------------------------------------
-# LOAD CSV DATASET
-# --------------------------------------------------
 
-@st.cache_data
+# =====================================================
+# LOAD LOGIN DATA
+# =====================================================
+
 def load_data():
 
-    file_path = Path("sample_login_logs.csv")
+    if not CSV_FILE.exists():
 
-    if not file_path.exists():
-        return pd.DataFrame()
+        st.error(
+            "sample_login_logs.csv was not found. "
+            "Please upload it into the same folder as app.py."
+        )
 
-    df = pd.read_csv(file_path)
+        st.stop()
+
+    try:
+        data = pd.read_csv(CSV_FILE)
+
+    except Exception as error:
+
+        st.error(f"Could not read CSV file: {error}")
+        st.stop()
 
     required_columns = [
         "timestamp",
@@ -137,184 +148,198 @@ def load_data():
         "status"
     ]
 
-    if not all(column in df.columns for column in required_columns):
-        return pd.DataFrame()
+    missing_columns = [
+        column for column in required_columns
+        if column not in data.columns
+    ]
 
-    df = df.rename(columns={
-        "timestamp": "Timestamp",
-        "user": "Username",
-        "ip_address": "IP Address",
-        "status": "Status"
-    })
+    if missing_columns:
 
-    df["Timestamp"] = pd.to_datetime(
-        df["Timestamp"],
+        st.error(
+            f"CSV is missing these columns: {missing_columns}"
+        )
+
+        st.stop()
+
+    data = data[required_columns].copy()
+
+    data["timestamp"] = pd.to_datetime(
+        data["timestamp"],
         errors="coerce"
     )
 
-    df["Username"] = df["Username"].astype(str)
-    df["IP Address"] = df["IP Address"].astype(str)
+    data["user"] = data["user"].astype(str).str.strip()
 
-    df["Status"] = (
-        df["Status"]
-        .astype(str)
-        .str.strip()
-        .str.capitalize()
+    data["ip_address"] = (
+        data["ip_address"].astype(str).str.strip()
     )
 
-    df = df.dropna(subset=["Timestamp"])
+    data["status"] = (
+        data["status"].astype(str).str.strip().str.title()
+    )
 
-    df = df[
-        df["Status"].isin(["Success", "Failed"])
+    data["status"] = data["status"].replace({
+        "Failure": "Failed",
+        "Fail": "Failed",
+        "Success": "Success"
+    })
+
+    data = data.dropna(
+        subset=["timestamp", "ip_address"]
+    )
+
+    data = data[
+        data["status"].isin(["Success", "Failed"])
     ]
 
-    return df
+    return data.sort_values("timestamp").reset_index(drop=True)
 
 
-df = load_data()
-
-
-if df.empty:
-
-    st.error(
-        "Dataset not found or invalid. "
-        "Please check that sample_login_logs.csv "
-        "is uploaded in the repository root."
-    )
-
-    st.stop()
-
-
-# --------------------------------------------------
-# SAVE LOGIN LOGS TO DATABASE
-# --------------------------------------------------
+# =====================================================
+# SAVE LOGIN RECORDS TO DATABASE
+# =====================================================
 
 def save_logs(data):
 
+    records = []
+
+    for row_number, (_, row) in enumerate(data.iterrows()):
+
+        timestamp = row["timestamp"].isoformat()
+
+        username = str(row["user"])
+        ip_address = str(row["ip_address"])
+        status = str(row["status"])
+
+        raw_key = (
+            f"{row_number}|{timestamp}|"
+            f"{username}|{ip_address}|{status}"
+        )
+
+        log_id = hashlib.sha256(
+            raw_key.encode()
+        ).hexdigest()
+
+        records.append((
+            log_id,
+            timestamp,
+            username,
+            ip_address,
+            status
+        ))
+
     with get_connection() as conn:
 
-        for _, row in data.iterrows():
-
-            raw_key = (
-                str(row["Timestamp"])
-                + str(row["Username"])
-                + str(row["IP Address"])
-                + str(row["Status"])
-            )
-
-            log_id = hashlib.sha256(
-                raw_key.encode()
-            ).hexdigest()
-
-            conn.execute("""
-            INSERT OR IGNORE INTO login_logs
-            (log_id, timestamp, username, ip_address, status)
-            VALUES (?, ?, ?, ?, ?)
-            """, (
-                log_id,
-                str(row["Timestamp"]),
-                row["Username"],
-                row["IP Address"],
-                row["Status"]
-            ))
+        conn.executemany("""
+        INSERT OR IGNORE INTO login_logs
+        (log_id, timestamp, username, ip_address, status)
+        VALUES (?, ?, ?, ?, ?)
+        """, records)
 
 
-save_logs(df)
-
-
-# --------------------------------------------------
-# THREAT DETECTION ENGINE
-# --------------------------------------------------
+# =====================================================
+# THREAT DETECTION
+# =====================================================
 
 def detect_threats(data):
 
-    failed = data[
-        data["Status"] == "Failed"
+    failed_logs = data[
+        data["status"] == "Failed"
     ].copy()
 
-    threats = []
+    if failed_logs.empty:
+        return pd.DataFrame()
 
-    for ip, group in failed.groupby("IP Address"):
+    results = []
 
-        times = pd.to_datetime(
-            group["Timestamp"],
-            errors="coerce"
-        ).dropna().sort_values()
+    for ip_address, group in failed_logs.groupby("ip_address"):
 
-        if times.empty:
-            continue
+        group = group.sort_values("timestamp").copy()
 
         time_series = pd.Series(
             1,
-            index=pd.DatetimeIndex(times)
+            index=pd.DatetimeIndex(group["timestamp"])
         )
 
-        rolling_counts = time_series.rolling(
-            "30min"
-        ).sum()
-
-        max_attempts = int(
-            rolling_counts.max()
+        rolling_counts = (
+            time_series.rolling("30min").sum()
         )
 
-        if max_attempts >= 5:
+        group["failed_attempts"] = (
+            rolling_counts.to_numpy()
+        )
 
-            end_time = rolling_counts.idxmax()
+        detected = group[
+            group["failed_attempts"] >= 5
+        ].copy()
 
-            if max_attempts >= 10:
+        if not detected.empty:
+
+            results.append(detected)
+
+    if not results:
+        return pd.DataFrame()
+
+    threats = pd.concat(
+        results,
+        ignore_index=True
+    )
+
+    threats["severity"] = threats[
+        "failed_attempts"
+    ].apply(
+        lambda count:
+        "Critical" if count >= 10
+        else "High" if count >= 7
+        else "Medium"
+    )
+
+    return threats.sort_values(
+        "failed_attempts",
+        ascending=False
+    ).reset_index(drop=True)
+
+
+# =====================================================
+# AUTOMATIC INCIDENT CREATION
+# =====================================================
+
+def create_incidents(threats):
+
+    if threats.empty:
+        return
+
+    # Create one incident per IP address per day.
+    incidents = threats.copy()
+
+    incidents["date"] = (
+        incidents["timestamp"].dt.strftime("%Y-%m-%d")
+    )
+
+    grouped = incidents.groupby(
+        ["ip_address", "date"]
+    )
+
+    with get_connection() as conn:
+
+        for (ip_address, date), group in grouped:
+
+            failed_attempts = int(
+                group["failed_attempts"].max()
+            )
+
+            if failed_attempts >= 10:
                 severity = "Critical"
 
-            elif max_attempts >= 7:
+            elif failed_attempts >= 7:
                 severity = "High"
 
             else:
                 severity = "Medium"
 
-            start_time = (
-                end_time - pd.Timedelta(minutes=30)
-            )
-
-            threats.append({
-                "IP Address": ip,
-                "Failed Attempts": max_attempts,
-                "Severity": severity,
-                "Window Start": start_time,
-                "Window End": end_time
-            })
-
-    return pd.DataFrame(
-        threats,
-        columns=[
-            "IP Address",
-            "Failed Attempts",
-            "Severity",
-            "Window Start",
-            "Window End"
-        ]
-    )
-
-
-threats = detect_threats(df)
-
-
-# --------------------------------------------------
-# AUTOMATIC INCIDENT CREATION
-# --------------------------------------------------
-
-def create_incidents(threat_data):
-
-    if threat_data.empty:
-        return
-
-    with get_connection() as conn:
-
-        for _, row in threat_data.iterrows():
-
-            signature = (
-                str(row["IP Address"])
-                + "|"
-                + str(row["Window End"])
-            )
+            signature = hashlib.sha256(
+                f"{ip_address}|{date}".encode()
+            ).hexdigest()
 
             conn.execute("""
             INSERT OR IGNORE INTO incidents
@@ -326,28 +351,55 @@ def create_incidents(threat_data):
                 status,
                 created_at
             )
-            VALUES (?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, 'Open', ?)
             """, (
                 signature,
-                row["IP Address"],
-                int(row["Failed Attempts"]),
-                row["Severity"],
-                "Open",
+                ip_address,
+                failed_attempts,
+                severity,
                 datetime.now().isoformat()
             ))
 
 
+# =====================================================
+# LOAD INCIDENTS
+# =====================================================
+
+def load_incidents():
+
+    with get_connection() as conn:
+
+        return pd.read_sql_query(
+            """
+            SELECT *
+            FROM incidents
+            ORDER BY id DESC
+            """,
+            conn
+        )
+
+
+# =====================================================
+# INITIAL DATA PROCESSING
+# =====================================================
+
+data = load_data()
+
+save_logs(data)
+
+threats = detect_threats(data)
+
 create_incidents(threats)
 
 
-# --------------------------------------------------
+# =====================================================
 # SIDEBAR NAVIGATION
-# --------------------------------------------------
+# =====================================================
 
 st.sidebar.title("🛡️ CyberShield")
 
 st.sidebar.caption(
-    "Enterprise Security Monitoring Platform"
+    "Enterprise Cybersecurity Monitoring"
 )
 
 page = st.sidebar.radio(
@@ -364,49 +416,48 @@ page = st.sidebar.radio(
 
 st.sidebar.markdown("---")
 
-st.sidebar.success("System Status: Active")
-
 st.sidebar.info(
-    "Monitoring synthetic cybersecurity login data."
+    "Demonstration project using synthetic cybersecurity login data."
 )
 
 
-# --------------------------------------------------
+# =====================================================
 # DASHBOARD
-# --------------------------------------------------
+# =====================================================
 
 if page == "Dashboard":
 
     st.title("🛡️ CyberShield Dashboard")
 
-    st.write(
-        "Enterprise Cybersecurity Log Monitoring "
-        "and Threat Detection System"
+    st.caption(
+        "Enterprise Login Security Monitoring & Threat Detection"
     )
 
-    total_logs = len(df)
+    total_logs = len(data)
 
     successful = len(
-        df[df["Status"] == "Success"]
+        data[data["status"] == "Success"]
     )
 
     failed = len(
-        df[df["Status"] == "Failed"]
+        data[data["status"] == "Failed"]
     )
 
-    threat_count = len(threats)
+    total_threats = len(threats)
 
-    critical_count = (
-        len(threats[threats["Severity"] == "Critical"])
-        if not threats.empty else 0
-    )
+    total_incidents = len(load_incidents())
 
-    col1, col2, col3, col4 = st.columns(4)
+    col1, col2, col3, col4, col5 = st.columns(5)
 
-    col1.metric("Total Login Events", f"{total_logs:,}")
-    col2.metric("Successful Logins", f"{successful:,}")
-    col3.metric("Failed Logins", f"{failed:,}")
-    col4.metric("Detected Threats", threat_count)
+    col1.metric("Total Logins", f"{total_logs:,}")
+
+    col2.metric("Successful", f"{successful:,}")
+
+    col3.metric("Failed", f"{failed:,}")
+
+    col4.metric("Threat Events", f"{total_threats:,}")
+
+    col5.metric("Incidents", f"{total_incidents:,}")
 
     st.markdown("---")
 
@@ -414,9 +465,11 @@ if page == "Dashboard":
 
     with left:
 
-        st.subheader("Login Activity Distribution")
+        st.subheader("Login Status Distribution")
 
-        status_counts = df["Status"].value_counts().reset_index()
+        status_counts = (
+            data["status"].value_counts().reset_index()
+        )
 
         status_counts.columns = [
             "Status",
@@ -427,175 +480,187 @@ if page == "Dashboard":
             status_counts,
             names="Status",
             values="Count",
-            hole=0.5,
-            title="Successful vs Failed Logins"
+            hole=0.5
         )
 
         st.plotly_chart(
             fig,
-            use_container_width=True
+            width="stretch"
         )
 
     with right:
 
-        st.subheader("Threat Severity Distribution")
+        st.subheader("Login Activity")
 
-        if not threats.empty:
+        activity = (
+            data.groupby(
+                data["timestamp"].dt.date
+            ).size().reset_index(name="Logins")
+        )
 
-            severity_counts = (
-                threats["Severity"]
-                .value_counts()
-                .reset_index()
-            )
+        activity.columns = [
+            "Date",
+            "Logins"
+        ]
 
-            severity_counts.columns = [
-                "Severity",
-                "Count"
-            ]
+        fig = px.line(
+            activity,
+            x="Date",
+            y="Logins",
+            markers=True
+        )
 
-            fig = px.bar(
-                severity_counts,
-                x="Severity",
-                y="Count",
-                title="Detected Threat Levels"
-            )
-
-            st.plotly_chart(
-                fig,
-                use_container_width=True
-            )
-
-        else:
-
-            st.info(
-                "No suspicious IP activity detected "
-                "in the current dataset."
-            )
+        st.plotly_chart(
+            fig,
+            width="stretch"
+        )
 
     st.markdown("---")
 
-    st.subheader("Recent Login Activities")
-
-    recent = df.sort_values(
-        "Timestamp",
-        ascending=False
-    ).head(10)
+    st.subheader("Recent Login Activity")
 
     st.dataframe(
-        recent,
-        use_container_width=True,
+        data.sort_values(
+            "timestamp",
+            ascending=False
+        ).head(10),
+        width="stretch",
         hide_index=True
     )
 
+    st.caption(
+        "Threat detection identifies five or more failed login "
+        "attempts from the same IP address within a rolling "
+        "30-minute window."
+    )
 
-# --------------------------------------------------
+
+# =====================================================
 # LOGIN MONITORING
-# --------------------------------------------------
+# =====================================================
 
 elif page == "Login Monitoring":
 
     st.title("Login Monitoring")
 
     st.write(
-        "Search and filter authentication activity."
+        "Monitor successful and failed login attempts."
     )
 
-    status_filter = st.selectbox(
-        "Filter by Status",
-        ["All", "Success", "Failed"]
-    )
+    col1, col2 = st.columns(2)
 
-    search_ip = st.text_input(
-        "Search IP Address"
-    )
+    with col1:
 
-    filtered = df.copy()
+        selected_status = st.selectbox(
+            "Filter by Status",
+            [
+                "All",
+                "Success",
+                "Failed"
+            ]
+        )
 
-    if status_filter != "All":
+    with col2:
+
+        ip_search = st.text_input(
+            "Search IP Address"
+        )
+
+    filtered = data.copy()
+
+    if selected_status != "All":
 
         filtered = filtered[
-            filtered["Status"] == status_filter
+            filtered["status"] == selected_status
         ]
 
-    if search_ip:
+    if ip_search:
 
         filtered = filtered[
-            filtered["IP Address"].str.contains(
-                search_ip,
+            filtered["ip_address"].str.contains(
+                ip_search,
                 case=False,
                 na=False
             )
         ]
 
     st.metric(
-        "Matching Login Events",
+        "Matching Records",
         len(filtered)
     )
 
     st.dataframe(
-        filtered.sort_values(
-            "Timestamp",
-            ascending=False
-        ),
-        use_container_width=True,
+        filtered,
+        width="stretch",
         hide_index=True
     )
 
+    csv_data = filtered.to_csv(
+        index=False
+    ).encode("utf-8")
 
-# --------------------------------------------------
+    st.download_button(
+        "Download Login Logs",
+        data=csv_data,
+        file_name="cybershield_login_logs.csv",
+        mime="text/csv"
+    )
+
+
+# =====================================================
 # THREAT DETECTION
-# --------------------------------------------------
+# =====================================================
 
 elif page == "Threat Detection":
 
     st.title("Advanced Threat Detection")
 
     st.write(
-        "Detects IP addresses with at least "
-        "5 failed login attempts within a rolling "
-        "30-minute window."
+        "Detect repeated failed login attempts from suspicious IP addresses."
     )
 
     st.info(
-        "Severity: Medium = 5–6 attempts | "
-        "High = 7–9 attempts | "
-        "Critical = 10 or more attempts."
+        "Detection rule: Five or more failed login attempts "
+        "from the same IP address within a rolling 30-minute window."
     )
 
     if threats.empty:
 
         st.success(
-            "No threats detected in the current dataset."
+            "No suspicious login patterns were detected "
+            "in the current dataset."
         )
 
         st.caption(
-            "This does not prove that the environment "
-            "is attack-free. The dataset contains "
-            "synthetic login events."
+            "The demonstration dataset is synthetic. "
+            "It may not contain repeated failed-login sequences."
         )
 
     else:
 
-        st.metric(
-            "Total Detected Threats",
+        col1, col2, col3 = st.columns(3)
+
+        col1.metric(
+            "Detected Events",
             len(threats)
         )
 
-        st.dataframe(
-            threats.sort_values(
-                "Failed Attempts",
-                ascending=False
-            ),
-            use_container_width=True,
-            hide_index=True
+        col2.metric(
+            "Suspicious IPs",
+            threats["ip_address"].nunique()
         )
 
-        st.subheader("Threat Severity")
+        col3.metric(
+            "Highest Failed Attempts",
+            int(threats["failed_attempts"].max())
+        )
+
+        st.markdown("---")
+
+        st.subheader("Threat Severity Distribution")
 
         severity_counts = (
-            threats["Severity"]
-            .value_counts()
-            .reset_index()
+            threats["severity"].value_counts().reset_index()
         )
 
         severity_counts.columns = [
@@ -607,68 +672,86 @@ elif page == "Threat Detection":
             severity_counts,
             x="Severity",
             y="Count",
-            title="Threat Severity Analysis"
+            color="Severity",
+            title="Detected Threat Events"
         )
 
         st.plotly_chart(
             fig,
-            use_container_width=True
+            width="stretch"
+        )
+
+        st.subheader("Detected Suspicious Activity")
+
+        st.dataframe(
+            threats[
+                [
+                    "timestamp",
+                    "user",
+                    "ip_address",
+                    "failed_attempts",
+                    "severity"
+                ]
+            ],
+            width="stretch",
+            hide_index=True
         )
 
 
-# --------------------------------------------------
+# =====================================================
 # INCIDENT MANAGEMENT
-# --------------------------------------------------
+# =====================================================
 
 elif page == "Incident Management":
 
     st.title("Incident Management")
 
     st.write(
-        "Review detected incidents and update "
-        "their investigation status."
+        "Review incidents and update their investigation status."
     )
 
-    with get_connection() as conn:
-
-        incidents = pd.read_sql_query(
-            "SELECT * FROM incidents ORDER BY id DESC",
-            conn
-        )
+    incidents = load_incidents()
 
     if incidents.empty:
 
-        st.info(
+        st.success(
             "No incidents have been created yet."
         )
 
     else:
 
-        open_count = len(
-            incidents[incidents["status"] == "Open"]
-        )
-
-        investigating_count = len(
-            incidents[
-                incidents["status"] == "Investigating"
-            ]
-        )
-
-        resolved_count = len(
-            incidents[
-                incidents["status"] == "Resolved"
-            ]
-        )
-
         col1, col2, col3 = st.columns(3)
 
-        col1.metric("Open", open_count)
-        col2.metric("Investigating", investigating_count)
-        col3.metric("Resolved", resolved_count)
+        col1.metric(
+            "Total Incidents",
+            len(incidents)
+        )
+
+        col2.metric(
+            "Open Incidents",
+            len(
+                incidents[
+                    incidents["status"] == "Open"
+                ]
+            )
+        )
+
+        col3.metric(
+            "Resolved Incidents",
+            len(
+                incidents[
+                    incidents["status"] == "Resolved"
+                ]
+            )
+        )
+
+        st.markdown("---")
+
+        st.subheader("Incident Records")
 
         st.dataframe(
             incidents,
-            use_container_width=True,
+            width="stretch",
             hide_index=True
         )
 
@@ -676,11 +759,23 @@ elif page == "Incident Management":
 
         st.subheader("Update Incident Status")
 
-        incident_ids = incidents["id"].tolist()
+        incident_options = incidents["id"].tolist()
 
         selected_id = st.selectbox(
             "Select Incident ID",
-            incident_ids
+            incident_options
+        )
+
+        selected_incident = incidents[
+            incidents["id"] == selected_id
+        ].iloc[0]
+
+        st.write(
+            f"IP Address: {selected_incident['ip_address']}"
+        )
+
+        st.write(
+            f"Severity: {selected_incident['severity']}"
         )
 
         new_status = st.selectbox(
@@ -689,21 +784,26 @@ elif page == "Incident Management":
                 "Open",
                 "Investigating",
                 "Resolved"
-            ]
+            ],
+            index=[
+                "Open",
+                "Investigating",
+                "Resolved"
+            ].index(selected_incident["status"])
         )
 
         if st.button("Update Incident"):
 
             with get_connection() as conn:
 
-                conn.execute("""
-                UPDATE incidents
-                SET status = ?
-                WHERE id = ?
-                """, (
-                    new_status,
-                    selected_id
-                ))
+                conn.execute(
+                    """
+                    UPDATE incidents
+                    SET status = ?
+                    WHERE id = ?
+                    """,
+                    (new_status, selected_id)
+                )
 
             st.success(
                 "Incident status updated successfully."
@@ -712,9 +812,9 @@ elif page == "Incident Management":
             st.rerun()
 
 
-# --------------------------------------------------
+# =====================================================
 # SECURITY REPORTS
-# --------------------------------------------------
+# =====================================================
 
 elif page == "Security Reports":
 
@@ -724,73 +824,83 @@ elif page == "Security Reports":
         "Download cybersecurity monitoring reports."
     )
 
+    incidents = load_incidents()
+
     st.subheader("Login Activity Report")
 
-    login_csv = df.to_csv(
+    login_csv = data.to_csv(
         index=False
     ).encode("utf-8")
 
     st.download_button(
-        "Download Login Logs CSV",
+        "Download Login Activity CSV",
         login_csv,
-        file_name="cybershield_login_logs.csv",
-        mime="text/csv"
+        "login_activity_report.csv",
+        "text/csv"
     )
 
     st.markdown("---")
 
     st.subheader("Threat Detection Report")
 
-    threat_csv = threats.to_csv(
-        index=False
-    ).encode("utf-8")
+    if threats.empty:
 
-    st.download_button(
-        "Download Threat Report CSV",
-        threat_csv,
-        file_name="cybershield_threat_report.csv",
-        mime="text/csv"
-    )
+        st.warning(
+            "There are no detected threats to export."
+        )
+
+    else:
+
+        threat_csv = threats.to_csv(
+            index=False
+        ).encode("utf-8")
+
+        st.download_button(
+            "Download Threat Report",
+            threat_csv,
+            "threat_detection_report.csv",
+            "text/csv"
+        )
 
     st.markdown("---")
 
     st.subheader("Incident Report")
 
-    with get_connection() as conn:
+    if incidents.empty:
 
-        incident_data = pd.read_sql_query(
-            "SELECT * FROM incidents",
-            conn
+        st.warning(
+            "There are no incidents to export."
         )
 
-    incident_csv = incident_data.to_csv(
-        index=False
-    ).encode("utf-8")
+    else:
 
-    st.download_button(
-        "Download Incident Report CSV",
-        incident_csv,
-        file_name="cybershield_incident_report.csv",
-        mime="text/csv"
-    )
+        incident_csv = incidents.to_csv(
+            index=False
+        ).encode("utf-8")
+
+        st.download_button(
+            "Download Incident Report",
+            incident_csv,
+            "incident_report.csv",
+            "text/csv"
+        )
 
 
-# --------------------------------------------------
+# =====================================================
 # DATABASE OVERVIEW
-# --------------------------------------------------
+# =====================================================
 
 elif page == "Database Overview":
 
     st.title("Database Overview")
 
     st.write(
-        "Overview of the SQLite database "
-        "used by CyberShield."
+        "View the records stored in the CyberShield SQLite database."
     )
 
     with get_connection() as conn:
 
-        log_count = pd.read_sql_query(
+        login_count = pd.read_sql_query(
             "SELECT COUNT(*) AS total FROM login_logs",
             conn
         ).iloc[0]["total"]
@@ -802,10 +912,10 @@ elif page == "Database Overview":
 
         recent_logs = pd.read_sql_query(
             """
-            SELECT timestamp, username, ip_address, status
+            SELECT *
             FROM login_logs
             ORDER BY timestamp DESC
-            LIMIT 10
+            LIMIT 20
             """,
             conn
         )
@@ -814,7 +924,7 @@ elif page == "Database Overview":
 
     col1.metric(
         "Stored Login Records",
-        f"{log_count:,}"
+        f"{login_count:,}"
     )
 
     col2.metric(
@@ -822,22 +932,34 @@ elif page == "Database Overview":
         f"{incident_count:,}"
     )
 
+    st.markdown("---")
+
     st.subheader("Recent Database Records")
 
     st.dataframe(
         recent_logs,
-        use_container_width=True,
+        width="stretch",
         hide_index=True
     )
 
+    st.caption(
+        "Database: cybershield_v2.db"
+    )
 
-# --------------------------------------------------
+
+# =====================================================
 # FOOTER
-# --------------------------------------------------
+# =====================================================
 
 st.markdown("---")
 
-st.caption(
-    "CyberShield | Educational Cybersecurity Portfolio Project "
-    "| Uses synthetic demonstration data"
+st.markdown(
+    """
+    <div style="text-align:center; color:#64748b;">
+        CyberShield | Cybersecurity Monitoring Portfolio Project
+        <br>
+        Built with Python, Streamlit, Pandas, Plotly and SQLite
+    </div>
+    """,
+    unsafe_allow_html=True
 )
